@@ -278,6 +278,9 @@
     font-size: 13px; color: var(--paper); flex: 1 1 auto; min-width: 90px;
   }
   .chain-step input[type="number"] { width: 60px; padding: 5px 8px; flex-shrink: 0; }
+  .chain-step-btn {
+    padding: 5px 10px; font-size: 11px; flex-shrink: 0; white-space: nowrap;
+  }
   .chain-step label.inline-check {
     display: flex; align-items: center; gap: 4px; font-family: var(--mono);
     font-size: 10px; color: var(--paper-dim); white-space: nowrap; cursor: pointer; user-select: none;
@@ -1157,6 +1160,18 @@ function euclideanDivision(dividend, divisor) {
   return { quotient, remainder };
 }
 
+// Shared range calculation: span of data (max-min) rounded up to the next
+// whole multiple of modulo, i.e. how many `modulo`-sized cycles the data
+// spans. Used by PositionVector._rangeCalculation and by opResize.
+function calcRange(data, modulo) {
+  if (data.length === 0) return modulo;
+  const maxValue = Math.max(...data);
+  const minValue = Math.min(...data);
+  const span = maxValue - minValue;
+  const { quotient } = euclideanDivision(span, modulo);
+  return modulo * (quotient + 1);
+}
+
 function gcd(a, b) {
   a = Math.abs(a);
   b = Math.abs(b);
@@ -1541,12 +1556,7 @@ class PositionVector {
 
   _rangeCalculation() {
     const modulo = this.user ? this.userRange : this.mod;
-    if (this.data.length === 0) return modulo;
-    const maxValue = Math.max(...this.data);
-    const minValue = Math.min(...this.data);
-    const span = maxValue - minValue;
-    const { quotient } = euclideanDivision(span, modulo);
-    return modulo * (quotient + 1);
+    return calcRange(this.data, modulo);
   }
 
   _initializeRange() {
@@ -2044,6 +2054,16 @@ function chord(scale, criterion, opts = {}) {
 let audioCtx = null;
 function getCtx() {
   if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  // A freshly-created (or backgrounded-tab) AudioContext starts life
+  // suspended until explicitly resumed. If we schedule notes against it
+  // before resume() completes, ctx.currentTime is still ~0 and the very
+  // first note gets scheduled against a clock that isn't running yet —
+  // audible as a click/truncated attack on the first chord only, since by
+  // the second chord the context is already 'running'. Kick the resume on
+  // every call (cheap no-op once running); callers that schedule notes
+  // still check ctx.state themselves and wait for resume() to land before
+  // computing any time against ctx.currentTime.
+  if (audioCtx.state === 'suspended') audioCtx.resume();
   return audioCtx;
 }
 
@@ -2073,14 +2093,25 @@ function playTone(freq, startTime, duration, gainPeak = 0.18) {
 
 function playSequence(notes, mod, { gap = 0.32, dur = 0.38 } = {}) {
   const ctx = getCtx();
-  const now = ctx.currentTime + 0.05;
-  notes.forEach((n, i) => playTone(noteToFreq(n, mod), now + i * gap, dur));
+  // Same race as liveNoteOn: `now` must be read after the context is
+  // actually running, or the whole sequence gets scheduled against a
+  // clock frozen near 0 and the first notes come out wrong.
+  const schedule = () => {
+    const now = ctx.currentTime + 0.05;
+    notes.forEach((n, i) => playTone(noteToFreq(n, mod), now + i * gap, dur));
+  };
+  if (ctx.state === 'running') schedule();
+  else ctx.resume().then(schedule);
 }
 
 function playChordTones(notes, mod, { dur = 1.1 } = {}) {
   const ctx = getCtx();
-  const now = ctx.currentTime + 0.05;
-  notes.forEach(n => playTone(noteToFreq(n, mod), now, dur, 0.13));
+  const schedule = () => {
+    const now = ctx.currentTime + 0.05;
+    notes.forEach(n => playTone(noteToFreq(n, mod), now, dur, 0.13));
+  };
+  if (ctx.state === 'running') schedule();
+  else ctx.resume().then(schedule);
 }
 
 // ------------------------------------------------------------
@@ -2095,17 +2126,27 @@ const liveVoices = new Map(); // voiceId -> { osc, gainNode, releasing }
 function liveNoteOn(voiceId, freq, gainPeak = 0.16) {
   liveNoteOff(voiceId, 0.01); // safety: clear any stuck voice with the same id
   const ctx = getCtx();
-  const now = ctx.currentTime;
-  const osc = ctx.createOscillator();
-  const gainNode = ctx.createGain();
-  osc.type = 'sine';
-  osc.frequency.value = freq;
-  gainNode.gain.setValueAtTime(0, now);
-  gainNode.gain.linearRampToValueAtTime(gainPeak, now + 0.012);
-  osc.connect(gainNode);
-  gainNode.connect(ctx.destination);
-  osc.start(now);
-  liveVoices.set(voiceId, { osc, gainNode, releasing: false });
+  const start = () => {
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gainNode = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gainNode.gain.setValueAtTime(0, now);
+    gainNode.gain.linearRampToValueAtTime(gainPeak, now + 0.012);
+    osc.connect(gainNode);
+    gainNode.connect(ctx.destination);
+    osc.start(now);
+    liveVoices.set(voiceId, { osc, gainNode, releasing: false });
+  };
+  // On the very first note, the context is still 'suspended' and
+  // ctx.currentTime hasn't started advancing — scheduling immediately
+  // here would start the oscillator against a clock stuck at ~0, which is
+  // what produced the "first chord sounds bad" click/truncated attack.
+  // Wait for resume() to actually land before starting the voice; on
+  // every later call the context is already running and this is instant.
+  if (ctx.state === 'running') start();
+  else ctx.resume().then(start);
 }
 
 function liveNoteOff(voiceId, release = 0.18) {
@@ -3344,8 +3385,202 @@ function opNegative(arr, root, modulo) {
   return arr.map(p => negativeHarmonyPitch(p, axis, modulo)).sort((a, b) => a - b);
 }
 
+// Spread notes out so consecutive pitches are neither too close nor more
+// than an octave (`modulo`) apart, interpolating the minimum allowed
+// interval from minRatioLow (bottom of the chord) to minRatioHigh (top),
+// unless allowTopCluster lets the top notes sit closer together.
+function opSpread(notes, modulo, allowTopCluster, minRatioLow, minRatioHigh) {
+  if (notes.length <= 1) return notes.slice();
+  const stepsForRatio = (ratio, mod) => Math.round(Math.log2(ratio) * mod);
+  const sorted = [...notes].sort((a, b) => a - b);
+  const n = sorted.length;
+  const minLow = stepsForRatio(minRatioLow, modulo);
+  const minHigh = allowTopCluster ? 0 : stepsForRatio(minRatioHigh, modulo);
+  const maxInterval = modulo;
+  const remainingPCs = [];
+  for (let i = 1; i < n; i++) remainingPCs.push(pmod(sorted[i], modulo));
+  const result = [sorted[0]];
+  function place(remaining, step, strict) {
+    if (!remaining.length) return true;
+    const minInterval = (n > 2) ? Math.round(minLow + (minHigh - minLow) * step / (n - 2)) : minLow;
+    const prev = result[result.length - 1];
+    const lo = prev + minInterval + 1;
+    const hi = prev + maxInterval - 1;
+    const options = [];
+    for (let i = 0; i < remaining.length; i++) {
+      const pc = remaining[i];
+      const offset = pmod(pc - pmod(lo, modulo), modulo);
+      const candidate = lo + offset;
+      if (!strict || candidate <= hi) options.push({ note: candidate, idx: i });
+    }
+    options.sort((a, b) => a.note - b.note);
+    for (const opt of options) {
+      result.push(opt.note);
+      const next = remaining.filter((_, i) => i !== opt.idx);
+      if (place(next, step + 1, strict)) return true;
+      result.pop();
+    }
+    return false;
+  }
+  if (!place(remainingPCs, 0, true)) place(remainingPCs, 0, false);
+  return result;
+}
+
+// Resize/extend an array to a new index range [start, end], cycling through
+// the sorted data and scaling by the range (calcRange) each time the index
+// wraps — mirrors PositionVector.element()/getRange() but on a plain array.
+function opResize(arr, start, end, modulo) {
+  if (!arr.length) return [];
+  const sorted = [...arr].sort((a, b) => a - b);
+  const sz = sorted.length;
+  const range = calcRange(sorted, modulo);
+  function element(index) {
+    const { quotient: cycles, remainder: idx } = euclideanDivision(index, sz);
+    return sorted[idx] + Math.abs(range) * cycles;
+  }
+  const out = [];
+  if (start <= end) {
+    for (let i = start; i <= end; i++) out.push(element(i));
+  } else {
+    for (let i = start; i >= end; i--) out.push(element(i));
+  }
+  return out;
+}
+
+// Collapse every note into whichever single octave (modulo-sized band)
+// contains the most original notes, mapping each note's pitch class into
+// that octave and deduplicating.
+function opClose(arr, modulo) {
+  if (!arr.length) return [];
+  // Count how many original notes fall in each octave (floor(p/modulo)*modulo)
+  const counts = new Map();
+  for (const p of arr) {
+    const { quotient } = euclideanDivision(p, modulo);
+    const oct = quotient * modulo;
+    counts.set(oct, (counts.get(oct) || 0) + 1);
+  }
+  // Pick the octave with the most notes (ties: lowest octave wins)
+  let bestOct = 0, bestCount = -1;
+  for (const [oct, cnt] of counts) {
+    if (cnt > bestCount || (cnt === bestCount && oct < bestOct)) {
+      bestCount = cnt; bestOct = oct;
+    }
+  }
+  // Map every note's pitch class into that octave, deduplicate
+  const seen = new Set();
+  const out = [];
+  for (const p of arr) {
+    const pc = pmod(p, modulo);
+    const mapped = bestOct + pc;
+    if (!seen.has(mapped)) { seen.add(mapped); out.push(mapped); }
+  }
+  return out.sort((a, b) => a - b);
+}
+
 function fmtList(arr) {
   return `[${arr.join(', ')}]`;
+}
+
+// ============================================================
+// VOICE LEADING AUTOMATION — ported from the C++ RototranslationMatrix /
+// voiceLeadingAutomation. Finds the rototranslation (cyclic re-voicing +
+// octave shift) of a "new" chord that lies closest to the previous chord,
+// so consecutive chords move by the smallest possible distance instead of
+// jumping to their root-position voicing every time.
+// ============================================================
+
+// Find the rototranslation index i into `target` such that target.element(i)
+// is the largest value <= reference's lowest note — i.e. where target's
+// voicing would sit right below (or at) the reference's floor, before we
+// fan out a window of nearby rototranslations around it.
+// NOTE: the original C++ computed diffOct as
+// referenceDiv.quotient - targetDiv.remainder, which mixes a quotient with
+// a remainder — almost certainly a typo for quotient - quotient (comparing
+// how many range-cycles each vector's floor note sits at). Fixed here.
+function voiceLeadingAlign(reference, target) {
+  const minV = reference.element(0);
+  const referenceDiv = euclideanDivision(reference.element(0), reference.getRange());
+  const targetDiv = euclideanDivision(target.element(0), target.getRange());
+  const diffOct = referenceDiv.quotient - targetDiv.quotient;
+  const size = target.size();
+  let i = diffOct * size;
+  while (target.element(i) <= minV) i++;
+  while (target.element(i) > minV) i--;
+  return i;
+}
+
+// Distance between two plain pitch arrays: sorts both, sums |a[i]-b[i]| over
+// the shared length, then for any leftover notes in the longer array adds
+// the average of that note's nearest and farthest distance to the shorter
+// array. Ported 1:1 from the C++ variationDistance.
+function variationDistance(a, b) {
+  a = [...a]; b = [...b];
+  if (a.length === 0 && b.length === 0) return 0;
+  if (a.length === 0 || b.length === 0) throw new Error('Empty vector, distance calculation is impossible.');
+  a.sort((x, y) => x - y);
+  b.sort((x, y) => x - y);
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  let total = 0;
+  for (let i = 0; i < minLen; i++) total += Math.abs(a[i] - b[i]);
+  const longer = a.length >= b.length ? a : b;
+  const shorter = a.length >= b.length ? b : a;
+  for (let i = minLen; i < maxLen; i++) {
+    const extra = longer[i];
+    let minDist = Infinity, maxDist = -Infinity;
+    for (const x of shorter) {
+      const d = Math.abs(extra - x);
+      if (d < minDist) minDist = d;
+      if (d > maxDist) maxDist = d;
+    }
+    total += (minDist + maxDist) / 2;
+  }
+  return total;
+}
+
+// Builds every rototranslation of `target` in a window of 2*n+1 candidates
+// centered on `center` (n = target.size()), mirroring the C++
+// rototranslationMatrix's `for i in [center-n, center+n]` loop.
+function rotoTranslationMatrix(target, center) {
+  const n = target.size();
+  const rows = [];
+  for (let i = center - n; i <= center + n; i++) {
+    rows.push({ vector: target.rotoTranslate(i), translation: i });
+  }
+  return { rows, center };
+}
+
+// Scores every row of a rototranslation matrix against `reference` using
+// distFunc (default variationDistance), sorted closest-first.
+function calculateVoiceLeadingDistances(reference, matrix, distFunc = variationDistance, doSort = true) {
+  const refData = reference.getData();
+  const rows = matrix.rows.map(row => ({
+    vector: row.vector,
+    translation: row.translation,
+    distance: distFunc(refData, row.vector.getData()),
+  }));
+  if (doSort) rows.sort((a, b) => a.distance - b.distance);
+  return { rows, center: matrix.center };
+}
+
+// Picks a row by percentile: complexity 0 = closest match (after sorting),
+// complexity 100 = furthest. Ported from RototranslationMatrixDistance::getByComplexity.
+function getByComplexity(distances, complexity = 0) {
+  if (distances.rows.length === 0) throw new Error('Cannot get by complexity from empty matrix');
+  if (complexity < 0 || complexity > 100) throw new Error('Complexity must be between 0 and 100');
+  const index = Math.trunc((complexity / 100) * (distances.rows.length - 1));
+  return distances.rows[index];
+}
+
+// Top-level entry point: given the previous chord (`reference`) and the
+// freshly-computed new chord (`target`), returns the rototranslation row
+// of `target` whose voicing lies closest to `reference` (complexity 0),
+// or a row further away for complexity > 0.
+function voiceLeadingAutomation(reference, target, complexity = 0) {
+  const center = voiceLeadingAlign(reference, target);
+  const matrix = rotoTranslationMatrix(target, center);
+  const distances = calculateVoiceLeadingDistances(reference, matrix, variationDistance, true);
+  return getByComplexity(distances, complexity);
 }
 
 // ============================================================
@@ -3364,9 +3599,12 @@ function buildChainStepHTML(prefix, step) {
   const on = !!step.defaultOn;
   const fieldsHTML = (step.fields || []).map(f => {
     if (f.type === 'checkbox') {
-      return `<label class="inline-check">
+      return `<label class="inline-check" title="${f.title || ''}">
         <input type="checkbox" id="${prefix}${f.id}" ${f.checked ? 'checked' : ''}>${f.label}
       </label>`;
+    }
+    if (f.type === 'button') {
+      return `<button type="button" class="ghost chain-step-btn" id="${prefix}${f.id}" title="${f.title || ''}">${f.label}</button>`;
     }
     return `<input type="number" id="${prefix}${f.id}" value="${f.value}" ${f.step !== undefined ? `step="${f.step}"` : ''} title="${f.title || ''}">`;
   }).join('\n      ');
@@ -3406,6 +3644,14 @@ function initTransformChain(prefix, wrapId, steps, stepOrderRef, onUpdate) {
     (s.fields || []).forEach(f => {
       const el = document.getElementById(prefix + f.id);
       if (!el) return;
+      if (f.type === 'button') {
+        el.addEventListener('click', (e) => {
+          e.stopPropagation(); // don't let the click bubble into drag/toggle handling
+          if (f.onClick) f.onClick();
+          onUpdate();
+        });
+        return;
+      }
       el.addEventListener(f.type === 'checkbox' ? 'change' : 'input', onUpdate);
     });
   });
@@ -3562,6 +3808,16 @@ let _kbvizLastOctaveSlider = null; // tracks the chord-octave slider value the w
 // own variables exist, and its cascade reads these via refreshKeyboardViz().
 let lastChordResult = [];
 let lastChordResultHeard = [];
+
+// Voice leading automation state. `voiceLeadingPrev` remembers the last
+// chord's raw pitch-class positions (post transform-chain, pre-octave) so
+// the next recompute can be re-voiced to sit as close to it as possible;
+// null means "no memory yet" (first chord since page load, or since the
+// step's Reset button was pressed), so that chord passes through
+// unchanged and becomes the new memory. Whether this runs at all is
+// driven by the 'voiceleading' step's on/off toggle in the chord chain,
+// same as every other draggable step.
+let voiceLeadingPrev = null;
 
 const scaleChainState = {
   stepOrder: ['root', 'mode', 'degree', 'invert', 'opmirror', 'negative'],
@@ -4170,6 +4426,11 @@ function getNum(id) {
   return el ? (parseInt(el.value, 10) || 0) : 0;
 }
 
+function getChecked(id) {
+  const el = document.getElementById(id);
+  return !!(el && el.checked);
+}
+
 // ============================================================
 // SCALE GENERATORS — JS ports of Euclidean, Clough-Douthett, Deep
 // ============================================================
@@ -4347,7 +4608,7 @@ let _criterionMode = 'position'; // 'position' or 'interval'
 let selectedDegrees = new Set([0, 2, 4]); // kept for compat; actually read from criterionPositionInput
 
 const chordChainState = {
-  stepOrder: ['degree', 'root', 'mode', 'invert', 'opmirror', 'negative'],
+  stepOrder: ['degree', 'root', 'mode', 'invert', 'opmirror', 'negative', 'close', 'spread', 'resize', 'voiceleading'],
 };
 
 const CHORD_CHAIN_STEPS = [
@@ -4368,6 +4629,25 @@ const CHORD_CHAIN_STEPS = [
   { op: 'negative', name: 'Negative',
     hint: 'Negative harmony applied to the chord',
     fields: [] },
+  { op: 'close', name: 'Close',
+    hint: 'Collapses the chord into whichever octave holds the most notes',
+    fields: [] },
+  { op: 'spread', name: 'Spread',
+    hint: 'Spreads notes apart so they are neither clustered nor more than an octave apart (min ratios 9/8 low, 4/3 high)',
+    fields: [
+      { id: 'spread-top-cluster', type: 'checkbox', label: 'Top cluster', checked: false, title: 'Let the top notes sit closer together' },
+    ] },
+  { op: 'resize', name: 'Resize',
+    hint: 'Extends or truncates the chord to a new index range, cycling through octaves',
+    fields: [
+      { id: 'resize-start', value: 0, step: 1, title: 'Start index' },
+      { id: 'resize-end', value: 3, step: 1, title: 'End index' },
+    ] },
+  { op: 'voiceleading', name: 'Auto-voicing',
+    hint: 'Re-voices this chord to whichever position sits closest to whatever came before it, so consecutive chords move smoothly instead of jumping. Reorder this step to control what it voice-leads: after Resize/Close/Spread, it smooths the fully-shaped chord; earlier in the chain, it smooths a rawer stage and later steps reshape the result again.',
+    fields: [
+      { id: 'voiceleading-reset', type: 'button', label: 'Reset', title: 'Forget the remembered previous chord and restart from this chord\'s own voicing', onClick: () => { voiceLeadingPrev = null; } },
+    ] },
 ];
 
 function criterionType() {
@@ -4513,6 +4793,47 @@ function updateChordBuilder() {
       }
       case 'negative': {
         // Already applied pre-selection above; skip here.
+        break;
+      }
+      case 'spread': {
+        // Ratios are fixed (not user-editable): 9/8 for the lowest interval,
+        // 4/3 for the highest, interpolated across the chord.
+        const allowTopCluster = getChecked('chord-spread-top-cluster');
+        result = opSpread(result, mod, allowTopCluster, 9 / 8, 4 / 3);
+        break;
+      }
+      case 'resize': {
+        const start = getNum('chord-resize-start');
+        const end = getNum('chord-resize-end');
+        result = opResize(result, start, end, mod);
+        break;
+      }
+      case 'close': {
+        result = opClose(result, mod);
+        break;
+      }
+      case 'voiceleading': {
+        // Re-voices `result` (whatever the chain has produced up to this
+        // point in the drag order) to whichever rototranslation sits
+        // closest to the previously remembered chord, so consecutive
+        // chords move smoothly instead of jumping. Guards against empty
+        // chords, since align()/element() on a zero-length PositionVector
+        // would divide by zero and spin forever.
+        if (result.length > 0) {
+          if (voiceLeadingPrev && voiceLeadingPrev.length > 0) {
+            try {
+              const reference = new PositionVector(voiceLeadingPrev, mod);
+              const target = new PositionVector(result, mod);
+              const row = voiceLeadingAutomation(reference, target, 0);
+              result = row.vector.getData();
+            } catch (e) {
+              // Leave result as computed so far if voice leading can't
+              // resolve a candidate (e.g. a degenerate range) — never let
+              // a voice-leading failure blank out the chord.
+            }
+          }
+          voiceLeadingPrev = result;
+        }
         break;
       }
     }
