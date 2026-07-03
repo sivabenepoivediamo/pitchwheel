@@ -1121,7 +1121,7 @@
           <input type="number" id="chord-rotation" value="0" style="width:65px;" title="Cyclically rotates the chord's voicing">
         </div>
         <div class="field" style="margin-bottom:0;">
-          <label for="chord-prevoices" title="Number of voices in the chord">Voices</label>
+          <label for="chord-prevoices" title="Number of voices in the chord (0 = criterion size)">Voices</label>
           <input type="number" id="chord-prevoices" value="3" style="width:65px;" title="Number of voices">
         </div>
       </div>
@@ -4635,7 +4635,7 @@ const CHORD_CHAIN_STEPS = [
   { op: 'spread', name: 'Spread',
     hint: 'Spreads notes apart so they are neither clustered nor more than an octave apart (min ratios 9/8 low, 4/3 high)',
     fields: [
-      { id: 'spread-top-cluster', type: 'checkbox', label: 'Top cluster', checked: false, title: 'Let the top notes sit closer together' },
+      { id: 'spread-top-cluster', type: 'checkbox', label: 'top cluster', checked: false, title: 'Allow note clustering at the top of the voicing' },
     ] },
   { op: 'resize', name: 'Resize',
     hint: 'Extends or truncates the chord to a new index range, cycling through octaves',
