@@ -273,6 +273,14 @@
     background: transparent; color: var(--paper-dim); cursor: pointer;
   }
   .op-toggle.on { background: var(--amber-dim); border-color: var(--amber); color: var(--amber); }
+  .auto-reset-btn {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.04em;
+    padding: 5px 10px; border-radius: 6px; flex-shrink: 0;
+    border: 1px solid var(--chrome); background: transparent;
+    color: var(--paper-dim); cursor: pointer; transition: border-color 0.12s, color 0.12s;
+  }
+  .auto-reset-btn:hover { border-color: var(--amber); color: var(--amber); }
+  .auto-reset-btn:active { background: var(--ink-raised); }
   .chain-step .step-name {
     font-family: var(--mono);
     font-size: 13px; color: var(--paper); flex: 1 1 auto; min-width: 90px;
@@ -369,6 +377,22 @@
   }
   .ctab:not(.active):hover {
     color: var(--paper);
+  }
+  .ctab:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+  .ctab:disabled:hover { color: var(--paper-dim); }
+  .auto-sub-wrap { margin-bottom: 14px; }
+  .auto-sub-wrap .criterion-row:last-child { margin-bottom: 0; }
+  .criterion-row .crit-label {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--paper-dim);
+    flex-shrink: 0;
+    white-space: nowrap;
   }
   .criterion-input-field input {
     width: 100% !important;
@@ -947,9 +971,32 @@
           <button class="mode-tab active" data-mode="root" title="Play a note to set the scale root">Root</button>
           <button class="mode-tab" data-mode="degree" title="Play a note to pick the chord's degree (degrees are mapped to white keys)">Degree</button>
           <button class="mode-tab" data-mode="direct" title="Pass-through">Direct</button>
+          <button class="mode-tab" data-mode="auto" title="Played notes automatically drive the scale">Auto</button>
         </div>
         <div class="mode-desc" id="input-mode-desc">
           Sets the <span class="val">scale root</span> and plays the chord.
+        </div>
+      </div>
+
+      <!-- Auto mode has its own sub-mode toggle, shown only while the Auto
+           tab above is active. (The raw debug readout that used to sit
+           here — last note / mode-rotation / transposition index — has
+           been removed from the UI; the modules' updateReadout() calls
+           are now no-ops since #auto-readout no longer exists.) -->
+      <div class="auto-sub-wrap" id="auto-sub-wrap" style="display:none;">
+        <div class="criterion-row">
+          <div class="criterion-toggle" id="auto-submode-toggle">
+            <button class="ctab active" id="auto-submode-interchange" data-value="interchange" title="Played notes filter the modal matrix of the original scale; the closest containing mode is selected">Modal Interchange</button>
+            <button class="ctab" id="auto-submode-modulation" data-value="modulation" title="Played notes filter every transposition of the original scale; the closest containing transposition is selected">Modulation</button>
+          </div>
+          <button class="auto-reset-btn" id="auto-reset-btn" title="Revert the scale to its baseline and clear the current auto reading">Reset</button>
+        </div>
+        <div class="criterion-row">
+          <span class="crit-label" title="What the automation measures pitch-distance against when picking the closest containing mode or transposition">Distance from</span>
+          <div class="criterion-toggle" id="auto-distance-ref-toggle">
+            <button class="ctab active" id="auto-distance-ref-original" data-value="original" title="Always measure distance from the scale's original baseline, so the automation keeps pulling back toward &quot;home&quot;">Original</button>
+            <button class="ctab" id="auto-distance-ref-current" data-value="current" title="Measure distance from wherever the scale currently sits, so the automation prefers the nearest step from here">Current</button>
+          </div>
         </div>
       </div>
 
@@ -972,6 +1019,7 @@
           </label>
         </div>
       </div>
+
 
       <div class="kbviz-wrap">
         <div class="kbviz-legend">
@@ -2346,6 +2394,27 @@ const InputEngine = (() => {
     slider.dispatchEvent(new Event('input', { bubbles: true }));
   }
 
+  // Auto mode side-effect: sets the Scale Lab's "Mode" step rotation (same
+  // field the user drags manually — scale-tx-mode), the way applyRootMode
+  // above drives the "Root" step. Used by modal-interchange automation to
+  // rotate the scale to the mode it picked.
+  //
+  // Sets window._autoWritingModeField around the write so the global
+  // scale-tx-mode listener (see AutoModalInterchange below) can tell this
+  // apart from a genuine user edit and skip re-baselining because of it.
+  function setScaleModeStep(rotation) {
+    const input = document.getElementById('scale-tx-mode');
+    if (!input) return;
+    if (scaleChainEnabled && !scaleChainEnabled.mode) {
+      const toggleBtn = document.querySelector('#scale-chain-wrap .op-toggle[data-op="mode"]');
+      if (toggleBtn) toggleBtn.click();
+    }
+    window._autoWritingModeField = true;
+    input.value = rotation;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    window._autoWritingModeField = false;
+  }
+
   // ---- Root/Direct mono stack ---------------------------------------------
   // Top-of-stack is always a real MIDI pitch here, so it DOES get
   // highlighted in the keyboard visualizer.
@@ -2364,6 +2433,12 @@ const InputEngine = (() => {
       } else {
         liveNoteOffAll();
       }
+    } else if (mode === 'auto') {
+      // Held notes (pitchStack.list()) drive whichever Auto sub-mode is
+      // active (Modal Interchange or Modulation); only the last-played
+      // note (newTop) actually sounds, as the chord root, via the same
+      // Root-mode mechanism.
+      currentAutoSubModeModule().onHeldNotesChanged(pitchStack.list(), newTop);
     }
     refreshKeyboardViz();
     updateInputReadout();
@@ -2429,18 +2504,21 @@ const InputEngine = (() => {
     if (!el) return;
     const heldList = pitchStack.list();
     const top = pitchStack.top();
-    const modeLabel = mode === 'root' ? 'root' : 'direct';
+    const modeLabel = mode === 'root' ? 'root' : (mode === 'auto' ? 'auto' : 'direct');
     el.innerHTML = heldList.length
       ? `<span class="label">${midiNoteName(top)}</span> <span class="label">(playing, ${modeLabel}) — held stack: ${heldList.map(midiNoteName).join(', ')}</span>`
       : `<span class="label">no input</span> (${modeLabel})`;
+    if (mode === 'auto') currentAutoSubModeModule().updateReadout();
   }
 
   // ---- mode switching ---------------------------------------------------
   function setMode(newMode) {
+    if (mode === 'auto' && newMode !== 'auto') currentAutoSubModeModule().onModeExit();
     mode = newMode;
     pitchStack.clear();
     degreeStack.clear();
     liveNoteOffAll(); // belt-and-suspenders: guarantees silence on mode switch
+    if (mode === 'auto') currentAutoSubModeModule().onModeEnter();
     refreshKeyboardViz();
   }
   function getMode() { return mode; }
@@ -2595,8 +2673,423 @@ const InputEngine = (() => {
     getplayingNote: () => pitchStack.top(),
     setupPcKeyboard, setPcKeyboardEnabled, getPcKeyboardEnabled,
     enableMidi, selectMidiInput,
+    // Exposed for AutoModalInterchange / AutoModulation, which live
+    // outside this closure but need to drive the same Mode-step /
+    // chord-shift-degree side effects and play the chord the same way
+    // Root/Degree mode do.
+    setScaleModeStep, setChordShiftDegree, soundCurrentChordSustained,
   };
 })();
+
+// ============================================================
+// AUTO MODE — held notes drive the scale automatically. Two
+// sub-modes are planned (see the Auto sub-toggle in the input card):
+// "Modal Interchange" (implemented here) and "Modulation" (not yet
+// implemented — its button is disabled in the HTML).
+//
+// Modal Interchange, in short: whatever notes are currently held are
+// treated as a filter over every mode (rotation) of the scale's
+// ORIGINAL, unrotated form (lastAutoBaseScalePositions — see
+// updateScaleLab). If the scale's currently active mode already
+// contains all held notes, nothing changes — this is what keeps the
+// scale from being yanked back to a "home" mode every time a note is
+// added when the current mode still fits. Only when a held note falls
+// outside the current mode does the automation search for the closest
+// mode (by pitch distance from the original scale) that contains every
+// held note, and rotate to it via the Scale Lab's existing Mode step.
+//
+// Only the last-played note actually sounds: it becomes the chord's
+// root exactly the way Root mode's applyRootMode does, and the chord
+// plays via the shared soundCurrentChordSustained() / Degree-logic
+// pipeline already used by Root and Degree modes.
+// ============================================================
+const AutoModalInterchange = (() => {
+  let lastNoteName = null; // for the readout only
+
+  // Reads the live scale-tx-mode value without going through the
+  // InputEngine closure (this module lives outside it).
+  function currentModeRotation() {
+    const el = document.getElementById('scale-tx-mode');
+    return el ? (parseInt(el.value, 10) || 0) : 0;
+  }
+
+  // True if `pv` (a PositionVector) contains every note in `notes`
+  // (MIDI note numbers), matched by pitch class in pv's own mod-space.
+  // Shared logic with filterModalMatrixRows, but reading a single
+  // PositionVector rather than filtering a matrix of rows.
+  function modeContainsNotes(pv, notes) {
+    if (!notes || notes.length === 0) return true;
+    const mod = pv.getMod();
+    const data = pv.getData();
+    return notes.every(midiNote => {
+      const noteMod = pmod(midiNoteToStep(midiNote, mod), mod);
+      return data.some(pos => pmod(pos, mod) === noteMod);
+    });
+  }
+
+  // Re-anchors "the original scale" to whatever the scale currently is
+  // right now (i.e. treats the live mode rotation as the new baseline).
+  // Called on entering Auto mode, and whenever the underlying scale
+  // changes structurally while Auto mode is active (generator/root/
+  // degree/invert/mirror/negative edits, or a genuine user edit of the
+  // mode-rotation field itself).
+  function rebaseline() {
+    autoModeBaseRotation = currentModeRotation();
+    updateScaleLab(); // recompute lastAutoBaseScalePositions against the new baseline
+  }
+
+  function onModeEnter() {
+    rebaseline();
+    updateReadout();
+  }
+
+  function onModeExit() {
+    lastNoteName = null;
+  }
+
+  // Modal Interchange never touches the live scale on exit (its rotation
+  // is meant to persist — see the Reset button below), so the handoff-
+  // safe variant used when switching Auto sub-modes is identical to a
+  // full exit. Kept as a separate name for symmetry with AutoModulation,
+  // whose two exit paths genuinely differ.
+  const onSubModeExit = onModeExit;
+
+  // User-facing "Reset" button: undoes whatever rotation the automation
+  // has drifted to, snapping scale-tx-mode back to the pinned baseline
+  // (autoModeBaseRotation), and clears any held-note state so the
+  // readout goes back to "no input". Unlike rebaseline() — which
+  // re-anchors the baseline to wherever the scale currently sits —
+  // this moves the *scale itself* back to the existing baseline.
+  function reset() {
+    InputEngine.setScaleModeStep(autoModeBaseRotation);
+    liveNoteOffAll();
+    lastNoteName = null;
+    updateReadout();
+  }
+
+  // Inverse of PositionVector.element(index): given an absolute step
+  // value (already in the vector's own mod-space, not just a pitch
+  // class), finds a degree index i such that pv.element(i) === step. If
+  // step's pitch class isn't in pv at all, falls back to the nearest
+  // pitch class present (by absolute distance), so a note the current
+  // mode doesn't contain still resolves to *some* nearby degree rather
+  // than silently doing nothing.
+  function stepToScaleDegree(pv, step) {
+    const data = pv.getData();
+    const range = pv.getRange() || pv.getMod();
+    if (data.length === 0) return 0;
+    let bestIndex = 0, bestDist = Infinity;
+    for (let i = 0; i < data.length; i++) {
+      const diff = step - data[i];
+      if (range !== 0 && diff % range === 0) {
+        const cycles = diff / range;
+        return i + cycles * data.length; // exact match
+      }
+      // Track nearest pitch-class as a fallback.
+      const mod = pv.getMod();
+      const pcDist = Math.min(
+        pmod(step - data[i], mod),
+        pmod(data[i] - step, mod)
+      );
+      if (pcDist < bestDist) { bestDist = pcDist; bestIndex = i; }
+    }
+    return bestIndex;
+  }
+
+  // Core entry point, called by InputEngine.pitchStack whenever the set
+  // of held notes changes (press or release) while in Auto mode.
+  // heldNotes: full held stack (oldest→newest, real MIDI note numbers).
+  // lastNote: the top of that stack (the note that should sound), or
+  // null if nothing is held anymore.
+  function onHeldNotesChanged(heldNotes, lastNote) {
+    if (lastNote === null) {
+      liveNoteOffAll();
+      lastNoteName = null;
+      updateReadout();
+      return;
+    }
+
+    const mod = currentScaleMod();
+    const baseScale = new PositionVector(lastAutoBaseScalePositions, mod);
+    const activeMode = new PositionVector(lastScalePositions, mod);
+
+    // Only re-run the automation if the currently active mode no longer
+    // contains all held notes — this is what lets the scale "stay put"
+    // rather than jumping to a different equally-valid mode every time
+    // a note is added that the current mode already covers.
+    if (!modeContainsNotes(activeMode, heldNotes)) {
+      // Distance reference: 'original' scores every candidate mode
+      // against the pinned baseline (baseScale itself, the old
+      // always-on behavior); 'current' scores against the mode the
+      // scale was actually sitting in just before this run (activeMode)
+      // instead, so the automation prefers the nearest step from here
+      // rather than always pulling back toward "home". The candidate
+      // modes themselves are always built from baseScale either way —
+      // only the distance metric's anchor point changes.
+      const reference = autoDistanceReference === 'current' ? activeMode : baseScale;
+      const picked = modalInterchangeAutomation(baseScale, heldNotes, 0, reference);
+      if (picked) {
+        InputEngine.setScaleModeStep(picked.modeIndex);
+      }
+      // If no mode contains all held notes, the scale is left as-is —
+      // there is nothing valid to switch to.
+    }
+
+    // Last-played note becomes the chord's anchor degree — "using the
+    // degree logic" per spec, i.e. the same setChordShiftDegree()
+    // mechanism Degree mode uses, NOT Root mode's transposition. The
+    // note is resolved against the scale AS IT NOW STANDS (post any
+    // mode rotation just applied above), converted to a scale-degree
+    // index via stepToScaleDegree, then the chord sounds via the shared
+    // sustained-chord pipeline.
+    //
+    // step is measured relative to chordAnchorNote() (a fixed MIDI 60
+    // reference — where PC_KEY_MAP's own baseline/Z-row sits), NOT raw
+    // MIDI note 0 — lastScalePositions holds small near-zero step
+    // values, so measuring from raw MIDI 0 would add a huge constant
+    // octave offset (however many octaves separate real MIDI pitches
+    // from the scale's internal representation) on top of the note's
+    // actual octave. Anchoring at 60 instead makes Z (MIDI 60) sound
+    // the chord's normal/home register with no shift, and Q (MIDI 72,
+    // one octave up in PC_KEY_MAP) sound it one octave up from there.
+    const step = midiNoteToStep(lastNote - chordAnchorNote(), mod);
+    const currentScale = new PositionVector(lastScalePositions, mod);
+    const rawDegree = stepToScaleDegree(currentScale, step);
+    // Use rawDegree as-is so the note's octave carries through to the
+    // sounded chord (pressing the same pitch class an octave up should
+    // sound an octave up), the same way Degree mode's three-row layout
+    // works. The chord-shift slider already supports a three-octave
+    // range ([-N, 2N], see syncChordShiftRange) for exactly this, and
+    // setChordShiftDegree clamps to it, so notes further out than that
+    // just clamp to the nearest edge rather than needing pre-folding.
+    InputEngine.setChordShiftDegree(rawDegree);
+    InputEngine.soundCurrentChordSustained();
+    lastNoteName = midiNoteName(lastNote);
+    updateReadout();
+  }
+
+  function updateReadout() {
+    const el = document.getElementById('auto-readout');
+    if (!el) return;
+    if (lastNoteName === null) {
+      el.innerHTML = `<span class="label">no input</span> (auto · modal interchange)`;
+      return;
+    }
+    const rotation = currentModeRotation();
+    el.innerHTML = `<span class="label">${lastNoteName}</span> <span class="label">(playing) — mode rotation</span> <span class="val">${rotation}</span>`;
+  }
+
+  return { onModeEnter, onModeExit, onSubModeExit, onHeldNotesChanged, rebaseline, reset, updateReadout };
+})();
+
+// ============================================================
+// AUTO MODE, sub-mode 2: "Modulation" — the counterpart to
+// AutoModalInterchange above. Where Modal Interchange rotates through
+// the scale's MODES (holding pitch classes fixed, changing which
+// degree the scale starts on), Modulation instead TRANSPOSES the scale
+// (holding the mode/shape fixed, shifting every pitch by some number of
+// semitones) to the closest transposition that contains all the
+// currently held notes.
+//
+// Structurally this mirrors AutoModalInterchange almost exactly:
+// whatever notes are held are treated as a filter over every
+// transposition of the scale's ORIGINAL, untransposed form
+// (lastPreModulationScalePositions — see updateScaleLab). If the
+// scale's currently active transposition already contains all held
+// notes, nothing changes. Only when a held note falls outside the
+// current transposition does the automation search for the closest
+// transposition (by pitch distance from the original scale) that
+// contains every held note, and retranspose to it directly (see
+// autoModulationTransposition — deliberately NOT via the Scale Lab's
+// Root step, which would carry the shift into an absolute,
+// octave-drifting position instead of a stable pitch-class shift).
+//
+// As with Modal Interchange, only the last-played note actually sounds:
+// it becomes the chord's root the same way, via the shared
+// soundCurrentChordSustained() / degree-logic pipeline.
+// ============================================================
+const AutoModulation = (() => {
+  let lastNoteName = null; // for the readout only
+
+  // True if `pv` (a PositionVector) contains every note in `notes`
+  // (MIDI note numbers), matched by pitch class in pv's own mod-space.
+  // Same shape as AutoModalInterchange's modeContainsNotes.
+  function transpositionContainsNotes(pv, notes) {
+    if (!notes || notes.length === 0) return true;
+    const mod = pv.getMod();
+    const data = pv.getData();
+    return notes.every(midiNote => {
+      const noteMod = pmod(midiNoteToStep(midiNote, mod), mod);
+      return data.some(pos => pmod(pos, mod) === noteMod);
+    });
+  }
+
+  // Re-anchors "the original scale" to whatever the scale currently is
+  // right now, and clears any transposition the automation had applied.
+  // Called on entering Auto mode (Modulation sub-mode), and whenever the
+  // underlying scale changes structurally while it's active
+  // (generator/root/mode/degree/invert/mirror/negative edits).
+  //
+  // Unlike AutoModalInterchange's rebaseline (which pins a rotation
+  // baseline that persists across updateScaleLab() calls),
+  // Modulation's baseline needs no pinned state at all: since it never
+  // writes into the Root field, lastPreModulationScalePositions is
+  // always just "the scale as the user has it right now", recomputed
+  // fresh on every updateScaleLab() call. Rebaselining here only needs
+  // to drop the automation's own last transposition and recompute.
+  function rebaseline() {
+    autoModulationTransposition = null;
+    updateScaleLab(); // recompute lastPreModulationScalePositions against the current scale
+  }
+
+  function onModeEnter() {
+    rebaseline();
+    updateReadout();
+  }
+
+  function onModeExit() {
+    lastNoteName = null;
+    autoModulationTransposition = null;
+    updateScaleLab(); // drop the automation's transposition, revert to the plain scale
+  }
+
+  // Lighter-weight counterpart to onModeExit(), used only when handing
+  // off to the *other* Auto sub-module (Modal Interchange) rather than
+  // leaving Auto mode entirely. Unlike onModeExit(), this deliberately
+  // does NOT clear autoModulationTransposition or touch the live scale —
+  // it leaves whatever transposition the automation last applied in
+  // place, so the incoming module's onModeEnter()/rebaseline() sees the
+  // scale exactly as Modulation left it and adopts it as the new
+  // baseline (see the #auto-submode-toggle listener's comment).
+  function onSubModeExit() {
+    lastNoteName = null;
+  }
+
+  // User-facing "Reset" button: drops whatever transposition the
+  // automation has applied, reverting the scale to its untransposed
+  // form, and clears held-note state so the readout goes back to
+  // "no input". Same effect as onModeExit but without leaving Auto mode.
+  function reset() {
+    liveNoteOffAll();
+    lastNoteName = null;
+    autoModulationTransposition = null;
+    updateScaleLab();
+    updateReadout();
+  }
+
+  // Same as AutoModalInterchange.stepToScaleDegree — resolves an
+  // absolute step value to a scale-degree index against `pv`, falling
+  // back to the nearest pitch class present if `step` isn't in `pv`.
+  function stepToScaleDegree(pv, step) {
+    const data = pv.getData();
+    const range = pv.getRange() || pv.getMod();
+    if (data.length === 0) return 0;
+    let bestIndex = 0, bestDist = Infinity;
+    for (let i = 0; i < data.length; i++) {
+      const diff = step - data[i];
+      if (range !== 0 && diff % range === 0) {
+        const cycles = diff / range;
+        return i + cycles * data.length; // exact match
+      }
+      const mod = pv.getMod();
+      const pcDist = Math.min(
+        pmod(step - data[i], mod),
+        pmod(data[i] - step, mod)
+      );
+      if (pcDist < bestDist) { bestDist = pcDist; bestIndex = i; }
+    }
+    return bestIndex;
+  }
+
+  // Core entry point, called by InputEngine.pitchStack whenever the set
+  // of held notes changes (press or release) while in Auto mode with
+  // the Modulation sub-mode active.
+  // heldNotes: full held stack (oldest→newest, real MIDI note numbers).
+  // lastNote: the top of that stack (the note that should sound), or
+  // null if nothing is held anymore.
+  function onHeldNotesChanged(heldNotes, lastNote) {
+    if (lastNote === null) {
+      liveNoteOffAll();
+      lastNoteName = null;
+      updateReadout();
+      return;
+    }
+
+    const mod = currentScaleMod();
+    const baseScale = new PositionVector(lastPreModulationScalePositions, mod);
+    const activeTransposition = new PositionVector(lastScalePositions, mod);
+
+    // Only re-run the automation if the currently active transposition
+    // no longer contains all held notes — lets the scale "stay put"
+    // rather than jumping to a different equally-valid transposition
+    // every time a note is added that the current one already covers.
+    if (!transpositionContainsNotes(activeTransposition, heldNotes)) {
+      // Distance reference: 'original' scores every candidate
+      // transposition against the untransposed baseline (baseScale
+      // itself, the old always-on behavior); 'current' scores against
+      // the transposition the scale was actually sitting at just
+      // before this run (activeTransposition) instead. Note this is
+      // NOT the same idea as Modal Interchange's "current": a
+      // modulation builds a genuinely new scale starting at a new
+      // pitch rather than re-offsetting/rotating the old one, so
+      // "current" here just means "the last transposition actually in
+      // effect", not a reinterpreted rotation of the original. The
+      // candidate transpositions themselves are always built from
+      // baseScale either way — only the distance metric's anchor point
+      // changes.
+      const reference = autoDistanceReference === 'current' ? activeTransposition : baseScale;
+      const picked = modulationAutomation(baseScale, heldNotes, 0, reference);
+      if (picked) {
+        // Apply directly as a wrapped pitch-class shift (see
+        // autoModulationTransposition's declaration) — never through
+        // the Root field, which would carry the shift into an
+        // absolute, octave-drifting position.
+        autoModulationTransposition = picked.transposition;
+        updateScaleLab();
+      }
+      // If no transposition contains all held notes, the scale is left
+      // as-is — there is nothing valid to switch to.
+    }
+
+    // Last-played note becomes the chord's anchor degree, resolved
+    // against the scale AS IT NOW STANDS (post any transposition just
+    // applied above), same mechanism Modal Interchange uses. rawDegree
+    // is used as-is (not folded to a single octave) so the note's
+    // octave carries through to the sounded chord — see Modal
+    // Interchange's matching comment for why step is measured from
+    // chordAnchorNote() rather than raw MIDI note 0.
+    const step = midiNoteToStep(lastNote - chordAnchorNote(), mod);
+    const currentScale = new PositionVector(lastScalePositions, mod);
+    const rawDegree = stepToScaleDegree(currentScale, step);
+    InputEngine.setChordShiftDegree(rawDegree);
+    InputEngine.soundCurrentChordSustained();
+    lastNoteName = midiNoteName(lastNote);
+    updateReadout();
+  }
+
+  function updateReadout() {
+    const el = document.getElementById('auto-readout');
+    if (!el) return;
+    if (lastNoteName === null) {
+      el.innerHTML = `<span class="label">no input</span> (auto · modulation)`;
+      return;
+    }
+    const offset = autoModulationTransposition || 0;
+    el.innerHTML = `<span class="label">${lastNoteName}</span> <span class="label">(playing) — transposition</span> <span class="val">${offset}</span>`;
+  }
+
+  return { onModeEnter, onModeExit, onSubModeExit, onHeldNotesChanged, rebaseline, reset, updateReadout };
+})();
+
+// Which Auto sub-mode is currently selected: 'interchange' or
+// 'modulation'. Read by InputEngine's pitchStack callback and by the
+// scale-tx-mode/scale-tx-root listeners below to decide which of
+// AutoModalInterchange / AutoModulation to drive. Changed only via the
+// #auto-submode-toggle buttons.
+let autoSubMode = 'interchange';
+function currentAutoSubModeModule() {
+  return autoSubMode === 'modulation' ? AutoModulation : AutoModalInterchange;
+}
 
 // MIDI note number → name, e.g. 60 -> "C4"
 function midiNoteName(n) {
@@ -2764,14 +3257,35 @@ function refreshKeyboardViz() {
   // Chord tones are shown at their actual sounded octave (post-octave-shift),
   // matching the helix's treatment of chord tones vs. the always-pitch-class scale ring.
   const chordNoteSet = new Set(lastChordResultHeard || []);
-  // Held-key highlighting only makes sense for real pitches (Root/Direct),
-  // and only for whichever single note is actually playing right now —
-  // input is monophonic with last-note priority, so highlighting the whole
-  // physically-held stack would misleadingly suggest several notes sound
-  // at once. Degree mode's keys are abstract selectors, not notes, so
-  // nothing is ever highlighted there.
+  // Held-key highlighting only makes sense for real pitches, and only
+  // for whichever single note is actually playing right now — input is
+  // monophonic with last-note priority, so highlighting the whole
+  // physically-held stack would misleadingly suggest several notes
+  // sound at once. Degree mode's keys are abstract selectors, not
+  // notes, so nothing is ever highlighted there.
+  //
+  // Root/Auto: the pressed key only sets a parameter (scale root, or
+  // scale mode/transposition + chord anchor degree) — what actually
+  // sounds is lastChordRootHeard, driven by the chord-shift-degree
+  // pipeline and the Octave slider, which can differ from the pressed
+  // key's own octave. Using the raw pressed key here would highlight
+  // the wrong register whenever they differ (see applyRootMode's own
+  // comment: pressing a key "does NOT affect what gets played").
+  // Direct: the pressed key IS the sounded pitch (no chord pipeline
+  // involved at all), so the raw MIDI note is exactly right there.
   const isDegreeMode = InputEngine.getMode && InputEngine.getMode() === 'degree';
-  const playingNote = (!isDegreeMode && InputEngine.getplayingNote) ? InputEngine.getplayingNote() : null;
+  const isDirectMode = InputEngine.getMode && InputEngine.getMode() === 'direct';
+  let playingNote = null;
+  if (isDegreeMode) {
+    playingNote = null;
+  } else if (isDirectMode) {
+    playingNote = InputEngine.getplayingNote ? InputEngine.getplayingNote() : null;
+  } else {
+    // root or auto
+    playingNote = (InputEngine.getplayingNote && InputEngine.getplayingNote() !== null)
+      ? lastChordRootHeard
+      : null;
+  }
   const heldSet = playingNote !== null ? new Set([playingNote]) : new Set();
 
   host.querySelectorAll('.kbviz-white, .kbviz-black').forEach(keyEl => {
@@ -3358,6 +3872,14 @@ function bestFifthStep(modulo, num = 3, den = 2) {
 
 function pmod(x, m) { return ((x % m) + m) % m; }
 
+// MIDI note number -> scale step in the current mod-space. Same
+// conversion InputEngine's private pcModToStep uses internally; exposed
+// globally here so AutoModalInterchange (defined outside that closure)
+// can derive pitch classes from held MIDI notes too.
+function midiNoteToStep(midiNote, mod) {
+  return Math.round(midiNote * mod / 12);
+}
+
 // Reflect a single pitch through axis in pitch-class space (mod modulo),
 // preserving octave offset
 function negativeHarmonyPitch(pitch, axis, modulo) {
@@ -3584,7 +4106,216 @@ function voiceLeadingAutomation(reference, target, complexity = 0) {
 }
 
 // ============================================================
+// MODAL INTERCHANGE AUTOMATION — ported from the C++ ModalMatrix /
+// ModalMatrixDistance / modalInterchangeAutomation.
+//
+// Given a scale (as a PositionVector), builds every mode of that scale
+// (one row per rotation, 0..size-1), optionally filters down to only the
+// modes that contain a given set of notes (by pitch class), scores the
+// remaining candidates by distance from the original scale, and picks one
+// by "complexity" (0 = closest match, 100 = furthest).
+//
+// Rows are plain objects { positions: PositionVector, modeIndex: number }
+// rather than a class, mirroring how the rest of this file already
+// prefers plain data over 1:1 class ports (see rotoTranslationMatrix).
+// ============================================================
+
+// Builds every mode (rotation of the interval pattern) of `pv`, index 0
+// is the scale unrotated (mode 0 = the scale as given). Mirrors the C++
+// modalMatrix(PositionVector) overload, which works via the interval
+// domain and converts back.
+function modalMatrixOf(pv) {
+  const mod = pv.getMod();
+  const iv = positionsToIntervals(pv);
+  const n = iv.size();
+  const rows = [];
+  for (let i = 0; i < n; i++) {
+    const rotatedIv = iv.rotate(i);
+    const posVec = intervalsToPositions(rotatedIv);
+    rows.push({ positions: new PositionVector(posVec.getData(), mod), modeIndex: i });
+  }
+  return rows;
+}
+
+// Keeps only rows whose PositionVector contains every note in `notes`
+// (matched by pitch class, i.e. mod `pv.getMod()`). Empty `notes` = no
+// filtering, mirroring the C++ early return.
+function filterModalMatrixRows(rows, notes) {
+  if (!notes || notes.length === 0) return rows;
+  return rows.filter(row => {
+    const pv = row.positions;
+    const mod = pv.getMod();
+    const data = pv.getData();
+    return notes.every(note => {
+      const noteMod = pmod(note, mod);
+      return data.some(pos => pmod(pos, mod) === noteMod);
+    });
+  });
+}
+
+// Manhattan distance between two plain pitch arrays (same convention as
+// the C++ manhattanDistance: compares element-by-element up to the
+// shorter length — no sorting, since mode rows are already positionally
+// aligned with the reference scale).
+function manhattanDistancePV(v1, v2) {
+  const length = Math.min(v1.length, v2.length);
+  let sum = 0;
+  for (let i = 0; i < length; i++) sum += Math.abs(v1[i] - v2[i]);
+  return sum;
+}
+
+// Scores every row against `reference` (a PositionVector) using
+// manhattan distance by default, sorted closest-first. Mirrors the C++
+// calculateDistances(PositionVector, ModalMatrix<PositionVector>, ...).
+function calculateModalDistances(reference, rows, distFunc = manhattanDistancePV, doSort = true) {
+  const refData = reference.getData();
+  const scored = rows.map(row => ({
+    positions: row.positions,
+    modeIndex: row.modeIndex,
+    distance: distFunc(refData, row.positions.getData()),
+  }));
+  if (doSort) scored.sort((a, b) => a.distance - b.distance);
+  return scored;
+}
+
+// Picks a scored row by percentile: complexity 0 = closest match,
+// complexity 100 = furthest. Same convention as getByComplexity() above,
+// factored separately so modal-interchange doesn't depend on the
+// voice-leading matrix's row shape.
+function getModalByComplexity(scoredRows, complexity = 0) {
+  if (scoredRows.length === 0) throw new Error('Cannot get by complexity from empty matrix');
+  if (complexity < 0 || complexity > 100) throw new Error('Complexity must be between 0 and 100');
+  const index = Math.trunc((complexity / 100) * (scoredRows.length - 1));
+  return scoredRows[index];
+}
+
+// Top-level entry point, mirrors the C++ modalInterchangeAutomation():
+// given the original (unrotated) scale and a set of notes that must be
+// present (by pitch class), returns the mode — { positions, modeIndex,
+// distance } — that best matches a reference scale while containing
+// all of those notes, at the requested complexity.
+//
+// `scale` always supplies the candidate modes (the matrix is always
+// built by rotating the scale's original, unrotated form — that part
+// never changes, since it's what defines "which modes exist to choose
+// from"). `reference`, if given, is a separate PositionVector to score
+// distance against; defaults to `scale` itself, preserving the old
+// behavior of measuring distance from the original. Passing the
+// scale's *currently active* mode as `reference` instead makes the
+// automation prefer the closest mode to wherever the scale sits right
+// now, rather than always pulling back toward the original — see the
+// "distance from" toggle wired to autoDistanceReference.
+function modalInterchangeAutomation(scale, notes, complexity = 0, reference = scale) {
+  const allModes = modalMatrixOf(scale);
+  const filtered = filterModalMatrixRows(allModes, notes);
+  if (filtered.length === 0) return null; // no mode contains all the notes
+  const scored = calculateModalDistances(reference, filtered);
+  return getModalByComplexity(scored, complexity);
+}
+
+// ============================================================
+// MODULATION AUTOMATION — ported from the C++ TranspositionMatrix /
+// TranspositionMatrixDistance / modulationAutomation.
+//
+// Where Modal Interchange rotates through a scale's MODES (permuting
+// which interval the scale starts on, keeping pitch classes anchored),
+// Modulation instead TRANSPOSES the scale through every possible root
+// (shifting every pitch by i semitones, mod n), keeping the scale's
+// mode/shape fixed. Given a scale (as a PositionVector), builds every
+// transposition (one row per shift, 0..mod-1), optionally filters down
+// to only the transpositions that contain a given set of notes (by
+// pitch class), scores the remaining candidates by distance from the
+// original scale, and picks one by "complexity" (0 = closest match,
+// 100 = furthest).
+//
+// Rows are plain objects { positions: PositionVector, transposition:
+// number } rather than a class, mirroring modalMatrixOf/TranspositionMatrix
+// above.
+// ============================================================
+
+// Builds every transposition of `pv`: shifts every pitch by i semitones
+// (i = 0..mod-1) and reduces mod n, sorting each resulting row — mirrors
+// the C++ transpositionMatrix(PositionVector): `(pv + i) % n`, sorted.
+function transpositionMatrixOf(pv) {
+  const mod = pv.getMod();
+  const n = mod;
+  const rows = [];
+  for (let i = 0; i < n; i++) {
+    const shifted = pv.getData().map(v => pmod(v + i, n));
+    shifted.sort((a, b) => a - b);
+    rows.push({ positions: new PositionVector(shifted, mod), transposition: i });
+  }
+  return rows;
+}
+
+// Keeps only rows whose PositionVector contains every note in `notes`
+// (matched by pitch class, i.e. mod `pv.getMod()`). Empty `notes` = no
+// filtering. Same shape as filterModalMatrixRows, kept separate since
+// modulation rows use `transposition` rather than `modeIndex`.
+function filterTranspositionMatrixRows(rows, notes) {
+  if (!notes || notes.length === 0) return rows;
+  return rows.filter(row => {
+    const pv = row.positions;
+    const mod = pv.getMod();
+    const data = pv.getData();
+    return notes.every(note => {
+      const noteMod = pmod(note, mod);
+      return data.some(pos => pmod(pos, mod) === noteMod);
+    });
+  });
+}
+
+// Scores every row against `reference` (a PositionVector) using
+// manhattan distance by default, sorted closest-first. Mirrors the C++
+// calculateDistances(PositionVector, TranspositionMatrix, ...).
+function calculateTranspositionDistances(reference, rows, distFunc = manhattanDistancePV, doSort = true) {
+  const refData = reference.getData();
+  const scored = rows.map(row => ({
+    positions: row.positions,
+    transposition: row.transposition,
+    distance: distFunc(refData, row.positions.getData()),
+  }));
+  if (doSort) scored.sort((a, b) => a.distance - b.distance);
+  return scored;
+}
+
+// Picks a scored row by percentile: complexity 0 = closest match,
+// complexity 100 = furthest. Same convention as getModalByComplexity.
+function getTranspositionByComplexity(scoredRows, complexity = 0) {
+  if (scoredRows.length === 0) throw new Error('Cannot get by complexity from empty matrix');
+  if (complexity < 0 || complexity > 100) throw new Error('Complexity must be between 0 and 100');
+  const index = Math.trunc((complexity / 100) * (scoredRows.length - 1));
+  return scoredRows[index];
+}
+
+// Top-level entry point, mirrors the C++ modulationAutomation(): given
+// the original (untransposed) scale and a set of notes that must be
+// present (by pitch class), returns the transposition — { positions,
+// transposition, distance } — that best matches a reference scale
+// while containing all of those notes, at the requested complexity.
+//
+// `scale` always supplies the candidate transpositions (every shift of
+// the scale's original, untransposed form — that part never changes,
+// since it's what defines "which transpositions exist to choose
+// from"). `reference`, if given, is a separate PositionVector to score
+// distance against; defaults to `scale` itself, preserving the old
+// behavior of measuring distance from the original. Passing the
+// scale's *currently active* transposition as `reference` instead
+// makes the automation prefer the closest transposition to wherever
+// the scale sits right now, rather than always pulling back toward
+// the original — see the "distance from" toggle wired to
+// autoDistanceReference.
+function modulationAutomation(scale, notes, complexity = 0, reference = scale) {
+  const allTranspositions = transpositionMatrixOf(scale);
+  const filtered = filterTranspositionMatrixRows(allTranspositions, notes);
+  if (filtered.length === 0) return null; // no transposition contains all the notes
+  const scored = calculateTranspositionDistances(reference, filtered);
+  return getTranspositionByComplexity(scored, complexity);
+}
+
+// ============================================================
 // TRANSFORM CHAIN — generic draggable, reorderable, toggleable
+
 // step list. Shared between Scale Lab and Chord Builder so both
 // get the same drag-to-reorder UX (ported from the harmonic-eq
 // transform chain).
@@ -3800,6 +4531,75 @@ const scaleReadout = document.getElementById('scale-readout');
 
 let lastScalePositions = [0, 2, 4, 5, 7, 9, 11];
 let _lastScaleMod = 12; // track prev mod for LCM rescaling
+
+// autoModulationTransposition: the pitch-class shift (0..mod-1) that Auto
+// Modulation currently wants applied to the scale, or null when it isn't
+// driving anything (Auto mode inactive, Modulation sub-mode inactive, or
+// no held notes yet). Deliberately NOT routed through the Root chain
+// step (scale-tx-root): that step accumulates an absolute, octave-
+// carrying offset (iv.setOffset(iv.getOffset() + r)), which is exactly
+// right for manual Root-mode note input (each press overwrites the
+// field with a small value) but corrupts register as soon as the
+// underlying scale positions drift away from octave 0 — a scale
+// anchored at position 13 instead of 1 sounds a full octave higher even
+// though both represent the same pitch class. Applying the shift here
+// instead, the same wrapped/sorted way transpositionMatrixOf scores its
+// candidates, keeps every position low and octave-stable no matter how
+// many times the automation retransposes.
+let autoModulationTransposition = null;
+
+// autoDistanceReference: 'original' or 'current'. Controls what both
+// Auto sub-modes measure candidate distance against when picking the
+// closest containing mode/transposition.
+//
+// - 'original' (the long-standing default): always score against the
+//   scale's original baseline (lastAutoBaseScalePositions for Modal
+//   Interchange, lastPreModulationScalePositions for Modulation) — the
+//   automation always tries to pull back toward "home" first.
+// - 'current': score against the scale exactly as it stood the moment
+//   before this automation run (lastScalePositions) instead — the
+//   automation prefers whatever mode/transposition is nearest to where
+//   it already is, so a chain of held-note changes drifts smoothly
+//   step-by-step rather than always re-measuring from the start.
+//
+// This matters differently for the two sub-modes because of what
+// "the original scale" means for each: Modal Interchange rotates the
+// SAME set of intervals to a different starting point (a mode change
+// doesn't alter pitch-class content, just where the scale begins), so
+// its baseline is naturally a rotation of the live scale. Modulation
+// instead builds an entirely new scale at a new starting pitch (a
+// modulation is not a rotation/offset of the old scale — it's a fresh
+// transposition), so "current" here means the last transposition the
+// scale was actually sitting at, not a reinterpretation of the
+// original's rotation.
+let autoDistanceReference = 'original';
+
+// ---- Auto Modal Interchange state ----------------------------------
+// autoModeBaseRotation: the scale-tx-mode value that counts as the user's
+// manual baseline. Auto Modal Interchange drives scale-tx-mode itself
+// (via setScaleModeStep) while held notes are active, so this — not the
+// live field value — is what updateScaleLab() uses to compute the
+// "original scale" (lastAutoBaseScalePositions) that the automation
+// always filters/rotates from.
+let autoModeBaseRotation = 0;
+// lastAutoBaseScalePositions: the scale, with mode-rotation pinned to
+// autoModeBaseRotation, ignoring whatever rotation the automation itself
+// most recently applied. Recomputed every updateScaleLab() call.
+let lastAutoBaseScalePositions = [0, 2, 4, 5, 7, 9, 11];
+let _lastAutoBaseScaleMod = 12;
+
+// ---- Auto Modulation state -------------------------------------------
+// Auto Modulation does NOT drive the Root chain step (see
+// autoModulationTransposition's declaration above for why) — it applies
+// its own transposition directly, on top of whatever posData the chain
+// already produced. That means the "original scale" it transposes from
+// is simply that pre-shift posData, live: it already reflects the
+// user's manual root/mode/degree/invert/mirror/negative edits, and
+// never drifts from the automation's own prior transpositions since
+// those never touch posData's inputs. Recomputed every
+// updateScaleLab() call, right before autoModulationTransposition is applied.
+let lastPreModulationScalePositions = [0, 2, 4, 5, 7, 9, 11];
+let _lastPreModulationScaleMod = 12;
 let _kbvizLastMod = null; // tracks the mod the keyboard visualizer was last built for
 let _kbvizLastRootPc = null; // tracks the root pitch-class the visible window was last anchored to
 let _kbvizLastOctaveSlider = null; // tracks the chord-octave slider value the window was last anchored to
@@ -3808,6 +4608,15 @@ let _kbvizLastOctaveSlider = null; // tracks the chord-octave slider value the w
 // own variables exist, and its cascade reads these via refreshKeyboardViz().
 let lastChordResult = [];
 let lastChordResultHeard = [];
+// The chord's actual sounded root pitch (real MIDI-comparable step,
+// unfolded and post-octave-shift) — distinct from anchorNote just below,
+// which is deliberately folded to a bare pitch class for the Helix's
+// "always on the bottom ring" display. Auto mode's keyboard-viz "held"
+// highlight needs the real register, not just the pitch class, since
+// the chord's sounding octave depends on both the played note's own
+// octave (via chord-shift degree) and the Octave slider — see
+// refreshKeyboardViz.
+let lastChordRootHeard = null;
 
 // Voice leading automation state. `voiceLeadingPrev` remembers the last
 // chord's raw pitch-class positions (post transform-chain, pre-octave) so
@@ -3848,6 +4657,18 @@ let chordChainEnabled = null;
 
 function currentScaleMod() {
   return Math.max(1, parseInt(scaleModInput.value, 10) || 12);
+}
+
+// The MIDI note that counts as "no octave offset" for Auto mode's
+// chord-shift-degree calculation: MIDI 60, matching PC_KEY_MAP's own
+// baseline (the physical keyboard's lower row — Z et al. — starts at
+// 60; the upper row — Q et al. — starts at 72, one octave up). Using
+// this fixed reference (rather than the chord-octave slider) is what
+// makes Z sound the chord's normal/home register and Q sound it one
+// octave up, regardless of where the Octave slider happens to be set —
+// matching how PC_KEY_MAP itself is defined independent of that slider.
+function chordAnchorNote() {
+  return 60;
 }
 
 // Derive interval steps from the currently selected scale-folder pill or
@@ -4319,11 +5140,75 @@ function updateScaleLab() {
     }
   }
 
+  // Live pre-shift scale — this is what Auto Modulation treats as "the
+  // original scale" to transpose from (see
+  // lastPreModulationScalePositions's declaration for why it's captured
+  // here rather than via a pinned-root duplicate pipeline).
+  lastPreModulationScalePositions = posData;
+  _lastPreModulationScaleMod = mod;
+
+  // If Auto Modulation currently wants a transposition applied, do it
+  // here as a final wrapped pitch-class shift — NOT via the Root
+  // chain step, which would bake an absolute octave-carrying offset
+  // into posData (see autoModulationTransposition's declaration for why).
+  if (autoModulationTransposition !== null) {
+    posData = posData.map(v => pmod(v + autoModulationTransposition, mod));
+    posData.sort((a, b) => a - b);
+  }
+
   const positions = new PositionVector(posData, mod);
   const intervals = positionsToIntervals(positions);
 
   lastScalePositions = posData;
   _lastScaleMod = mod;
+
+  // "Auto base scale" — same pipeline as above, but the 'mode' step's
+  // rotation is forced to autoModeBaseRotation instead of read live from
+  // scale-tx-mode. This is the scale Auto Modal Interchange treats as
+  // "the original scale": it stays fixed across the automation's own mode
+  // rotations, and only moves when the user changes the generator, root,
+  // degree, invert, mirror, negative, or the manual mode-rotation baseline
+  // itself (see AutoModalInterchange.rebaseline()).
+  let autoBasePosData = scale.toPositions().getData();
+  for (const op of scaleChainState.stepOrder) {
+    if (!scaleChainEnabled[op]) continue;
+    switch (op) {
+      case 'mode': {
+        const iv = positionsToIntervals(new PositionVector(autoBasePosData, mod));
+        autoBasePosData = intervalsToPositions(iv.rotate(autoModeBaseRotation)).getData();
+        break;
+      }
+      case 'degree': {
+        const d = getNum('scale-tx-degree');
+        autoBasePosData = new PositionVector(autoBasePosData, mod).rotoTranslate(d).getData();
+        break;
+      }
+      case 'root': {
+        const r = getNum('scale-tx-root');
+        const iv = positionsToIntervals(new PositionVector(autoBasePosData, mod));
+        iv.setOffset(iv.getOffset() + r);
+        autoBasePosData = intervalsToPositions(iv).getData();
+        break;
+      }
+      case 'invert': {
+        const ax = getNum('scale-tx-axis');
+        const iv = positionsToIntervals(new PositionVector(autoBasePosData, mod));
+        autoBasePosData = intervalsToPositions(iv.inversion(ax)).getData();
+        break;
+      }
+      case 'opmirror': {
+        autoBasePosData = opMirror(autoBasePosData, 0);
+        break;
+      }
+      case 'negative': {
+        const root = getNum('scale-tx-root');
+        autoBasePosData = opNegative(autoBasePosData, root, mod);
+        break;
+      }
+    }
+  }
+  lastAutoBaseScalePositions = autoBasePosData;
+  _lastAutoBaseScaleMod = mod;
 
   // Analysis uses a version of the scale that ignores root, degree, and invert
   // transforms — those just transpose or rotate without changing interval content.
@@ -4569,6 +5454,29 @@ let runGenerator; // declared here so it can be called after chain init below
 }
 
 scaleChainEnabled = initTransformChain('scale-', 'scale-chain-wrap', SCALE_CHAIN_STEPS, scaleChainState.stepOrder, updateScaleLab);
+
+// If the user drags/types the Mode step's rotation themselves while Auto
+// Modal Interchange is active, that new value becomes the automation's
+// baseline going forward — same idea as touching Root/Degree/Invert/etc,
+// which already flow into lastAutoBaseScalePositions on every
+// updateScaleLab() call. Only genuine user edits count here:
+// InputEngine.setScaleModeStep sets window._autoWritingModeField around
+// its own writes so this listener can ignore those.
+document.getElementById('scale-tx-mode').addEventListener('input', () => {
+  if (window._autoWritingModeField) return; // automation's own write — not a user edit
+  if (InputEngine.getMode() === 'auto' && autoSubMode === 'interchange') AutoModalInterchange.rebaseline();
+});
+
+// A manual edit to the Root step while Auto Modulation is active means
+// the user has changed the scale itself — clears the automation's own
+// transposition and re-baselines against the new root. Unlike the Mode
+// listener above, no window._autoWriting* guard is needed here: Auto
+// Modulation never writes to scale-tx-root itself (see
+// autoModulationTransposition's declaration), so every 'input' event on
+// this field is necessarily a genuine user edit.
+document.getElementById('scale-tx-root').addEventListener('input', () => {
+  if (InputEngine.getMode() === 'auto' && autoSubMode === 'modulation') AutoModulation.rebaseline();
+});
 
 buildScaleFolders(() => { scaleCustomInput.dataset.dirty = '0'; _scaleLastSetBy = 'picker'; updateScaleLab(); });
 initScaleSearch();
@@ -4879,6 +5787,9 @@ function updateChordBuilder() {
   // appear on the bottom ring — showing the abstract pitch-class, not a register choice.
   const octSemis = chordOctaveSemis();
   lastChordResultHeard = transposeByOctave(result, mod, octSemis);
+  // Unfolded (not %mod) anchor step + the same octave shift = the real
+  // sounded root, for refreshKeyboardViz's Auto-mode "held" highlight.
+  lastChordRootHeard = new PositionVector(helixScalePositions, mod).element(effectiveAnchorDegree) + octSemis;
 
   updateHelix({ mod, scalePositions: helixScalePositions, chordPositions: lastChordResultHeard, anchorNote });
   refreshKeyboardViz();
@@ -4936,6 +5847,7 @@ const MODE_DESCRIPTIONS = {
   root: 'Sets the <span class="val">scale root</span> and plays the chord.',
   degree: 'Sets the <span class="val">scale degree</span> and plays the chord.',
   direct: 'Pass-through.',
+  auto: 'Played notes automatically drive the <span class="val">scale mode or transposition</span>; the last note played sets the chord root.',
 };
 
 document.querySelectorAll('#input-mode-toggle .mode-tab').forEach(tab => {
@@ -4945,7 +5857,59 @@ document.querySelectorAll('#input-mode-toggle .mode-tab').forEach(tab => {
     const m = tab.dataset.mode;
     InputEngine.setMode(m);
     document.getElementById('input-mode-desc').innerHTML = MODE_DESCRIPTIONS[m];
+    document.getElementById('auto-sub-wrap').style.display = (m === 'auto') ? '' : 'none';
     refreshKeyboardViz();
+  });
+});
+
+// Auto sub-mode toggle (Modal Interchange / Modulation). Switching sub-
+// modes while Auto mode is active hands off cleanly: the outgoing
+// module's onSubModeExit() clears its readout state WITHOUT reverting
+// any rotation/transposition the automation had applied (that's the
+// difference from the full onModeExit() used when leaving Auto mode
+// entirely — see each module's onSubModeExit for details). Then the
+// incoming module's onModeEnter() re-baselines against the scale as it
+// stands right now (so, e.g., switching from Modulation to Modal
+// Interchange treats whatever transposition Modulation left the scale
+// at as the new "original scale" for Modal Interchange's own rotations,
+// and vice versa).
+document.querySelectorAll('#auto-submode-toggle .ctab:not([disabled])').forEach(tab => {
+  tab.addEventListener('click', () => {
+    const newSubMode = tab.dataset.value;
+    if (newSubMode === autoSubMode) return;
+    document.querySelectorAll('#auto-submode-toggle .ctab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    const wasAutoActive = InputEngine.getMode() === 'auto';
+    const outgoingModule = currentAutoSubModeModule();
+    if (wasAutoActive) outgoingModule.onSubModeExit();
+    autoSubMode = newSubMode;
+    const incomingModule = currentAutoSubModeModule();
+    if (wasAutoActive) incomingModule.onModeEnter();
+  });
+});
+
+// Reset button: always acts on whichever Auto sub-mode is currently
+// selected, reverting its automation-driven state (rotation or
+// transposition) back to baseline and clearing the "no input" readout.
+// Works regardless of whether Auto mode is the active input mode, since
+// the button is only visible while Auto's panel is showing anyway.
+document.getElementById('auto-reset-btn').addEventListener('click', () => {
+  currentAutoSubModeModule().reset();
+});
+
+// Distance-reference toggle (Original / Current): shared by both Auto
+// sub-modes via the autoDistanceReference module-level variable read
+// in each module's onHeldNotesChanged. Doesn't itself trigger a
+// re-pick — it only takes effect the next time held notes change and
+// the automation actually runs — so no rebaseline/updateScaleLab call
+// is needed here, just flipping the flag both modules already read.
+document.querySelectorAll('#auto-distance-ref-toggle .ctab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    const value = tab.dataset.value;
+    if (value === autoDistanceReference) return;
+    document.querySelectorAll('#auto-distance-ref-toggle .ctab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    autoDistanceReference = value;
   });
 });
 
