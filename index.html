@@ -994,8 +994,8 @@
         <div class="criterion-row">
           <span class="crit-label" title="What the automation measures pitch-distance against when picking the closest containing mode or transposition">Distance from</span>
           <div class="criterion-toggle" id="auto-distance-ref-toggle">
-            <button class="ctab active" id="auto-distance-ref-original" data-value="original" title="Always measure distance from the scale's original baseline, so the automation keeps pulling back toward &quot;home&quot;">Original</button>
-            <button class="ctab" id="auto-distance-ref-current" data-value="current" title="Measure distance from wherever the scale currently sits, so the automation prefers the nearest step from here">Current</button>
+            <button class="ctab" id="auto-distance-ref-original" data-value="original" title="Always measure distance from the scale's original baseline, so the automation keeps pulling back toward &quot;home&quot;">Original</button>
+            <button class="ctab active" id="auto-distance-ref-current" data-value="current" title="Measure distance from wherever the scale currently sits, so the automation prefers the nearest step from here">Current</button>
           </div>
         </div>
       </div>
@@ -2705,6 +2705,13 @@ const InputEngine = (() => {
 // ============================================================
 const AutoModalInterchange = (() => {
   let lastNoteName = null; // for the readout only
+  // The chord-shift-degree value in effect when Auto mode was entered
+  // (before any held note has driven setChordShiftDegree). Reset()
+  // restores this alongside the mode rotation, so Reset genuinely
+  // returns to "the original values" rather than just undoing the
+  // rotation while leaving the chord anchor wherever the last held
+  // note left it.
+  let baseChordShiftDegree = 0;
 
   // Reads the live scale-tx-mode value without going through the
   // InputEngine closure (this module lives outside it).
@@ -2735,6 +2742,7 @@ const AutoModalInterchange = (() => {
   // mode-rotation field itself).
   function rebaseline() {
     autoModeBaseRotation = currentModeRotation();
+    baseChordShiftDegree = parseInt(document.getElementById('chord-shift').value, 10) || 0;
     updateScaleLab(); // recompute lastAutoBaseScalePositions against the new baseline
   }
 
@@ -2762,6 +2770,7 @@ const AutoModalInterchange = (() => {
   // this moves the *scale itself* back to the existing baseline.
   function reset() {
     InputEngine.setScaleModeStep(autoModeBaseRotation);
+    InputEngine.setChordShiftDegree(baseChordShiftDegree);
     liveNoteOffAll();
     lastNoteName = null;
     updateReadout();
@@ -2910,6 +2919,10 @@ const AutoModalInterchange = (() => {
 // ============================================================
 const AutoModulation = (() => {
   let lastNoteName = null; // for the readout only
+  // Same idea as AutoModalInterchange's baseChordShiftDegree: the
+  // chord-shift-degree value in effect when this sub-mode was entered,
+  // restored by Reset alongside dropping the automation's transposition.
+  let baseChordShiftDegree = 0;
 
   // True if `pv` (a PositionVector) contains every note in `notes`
   // (MIDI note numbers), matched by pitch class in pv's own mod-space.
@@ -2939,6 +2952,7 @@ const AutoModulation = (() => {
   // to drop the automation's own last transposition and recompute.
   function rebaseline() {
     autoModulationTransposition = null;
+    baseChordShiftDegree = parseInt(document.getElementById('chord-shift').value, 10) || 0;
     updateScaleLab(); // recompute lastPreModulationScalePositions against the current scale
   }
 
@@ -2973,6 +2987,7 @@ const AutoModulation = (() => {
     liveNoteOffAll();
     lastNoteName = null;
     autoModulationTransposition = null;
+    InputEngine.setChordShiftDegree(baseChordShiftDegree);
     updateScaleLab();
     updateReadout();
   }
@@ -3132,7 +3147,7 @@ function isBlackPc(pc) { return KBVIZ_BLACK_PCS.includes(pc); }
 
 // View-only state: how many octaves the visible window is shifted
 // from its root-anchored default. Persists across root/scale changes.
-let kbvizOctaveOffset = 0;
+let kbvizOctaveOffset = 1;
 
 // The scale root's pitch class, taken from lastScalePositions[0] (the
 // app's existing convention for "the root" — see the Helix module).
@@ -3256,7 +3271,13 @@ function refreshKeyboardViz() {
   const scalePcs = new Set((lastScalePositions || []).map(n => ((n % mod) + mod) % mod));
   // Chord tones are shown at their actual sounded octave (post-octave-shift),
   // matching the helix's treatment of chord tones vs. the always-pitch-class scale ring.
-  const chordNoteSet = new Set(lastChordResultHeard || []);
+  // lastChordResultHeard lives in the app's absolute step-space, where step 0 = C0
+  // (see noteToFreq's anchoring comment). The piano keys here are addressed by
+  // standard MIDI note number, where 0 = C-1 — one octave lower than step-space's
+  // zero. Without the +12 conversion, every chord tone (and the held-root
+  // highlight below) lit up exactly one octave below where it actually sounds.
+  const STEP_SPACE_TO_MIDI = 12;
+  const chordNoteSet = new Set((lastChordResultHeard || []).map(n => n + STEP_SPACE_TO_MIDI));
   // Held-key highlighting only makes sense for real pitches, and only
   // for whichever single note is actually playing right now — input is
   // monophonic with last-note priority, so highlighting the whole
@@ -3282,8 +3303,11 @@ function refreshKeyboardViz() {
     playingNote = InputEngine.getplayingNote ? InputEngine.getplayingNote() : null;
   } else {
     // root or auto
+    // lastChordRootHeard is also step-space (0 = C0, see chordNoteSet above),
+    // so it needs the same +12 conversion to line up with the MIDI-addressed
+    // piano keys — otherwise the held-root ring shows an octave low too.
     playingNote = (InputEngine.getplayingNote && InputEngine.getplayingNote() !== null)
-      ? lastChordRootHeard
+      ? lastChordRootHeard + STEP_SPACE_TO_MIDI
       : null;
   }
   const heldSet = playingNote !== null ? new Set([playingNote]) : new Set();
@@ -4572,7 +4596,7 @@ let autoModulationTransposition = null;
 // transposition), so "current" here means the last transposition the
 // scale was actually sitting at, not a reinterpretation of the
 // original's rotation.
-let autoDistanceReference = 'original';
+let autoDistanceReference = 'current';
 
 // ---- Auto Modal Interchange state ----------------------------------
 // autoModeBaseRotation: the scale-tx-mode value that counts as the user's
