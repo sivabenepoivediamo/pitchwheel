@@ -990,6 +990,10 @@
             <button class="ctab" id="auto-submode-modulation" data-value="modulation" title="Played notes filter every transposition of the original scale; the closest containing transposition is selected">Modulation</button>
           </div>
           <button class="auto-reset-btn" id="auto-reset-btn" title="Revert the scale to its baseline and clear the current auto reading">Reset</button>
+          <label class="toggle-pill" id="autoreset-toggle-label" title="When on, the scale snaps back to the selected sub-mode's baseline every time a new phrase starts (a note pressed after all notes were released), before that note's own automation runs">
+            <input type="checkbox" id="autoreset-toggle">
+            <span id="autoreset-toggle-text">Autoreset Off</span>
+          </label>
         </div>
         <div class="criterion-row">
           <span class="crit-label" title="What the automation measures pitch-distance against when picking the closest containing mode or transposition">Distance from</span>
@@ -2818,6 +2822,22 @@ const AutoModalInterchange = (() => {
       return;
     }
 
+    // Autoreset: heldNotes.length === 1 means the stack just went from
+    // empty to one note — a fresh phrase starting (a "retrigger"), as
+    // opposed to a note being added on top of others already held. When
+    // the toggle is on, snap the mode rotation and chord-shift-degree
+    // back to baseline first, so this new phrase starts from the
+    // selected scale mode rather than wherever the last phrase drifted
+    // to. This deliberately reuses the same baseline values Reset uses
+    // (autoModeBaseRotation / baseChordShiftDegree), NOT a live scale
+    // write — modeContainsNotes()/activeMode below are re-read after
+    // this so the "stays put if it already fits" check runs against the
+    // freshly-reset rotation, not the pre-reset one.
+    if (autoResetEnabled && heldNotes.length === 1) {
+      InputEngine.setScaleModeStep(autoModeBaseRotation);
+      InputEngine.setChordShiftDegree(baseChordShiftDegree);
+    }
+
     const mod = currentScaleMod();
     const baseScale = new PositionVector(lastAutoBaseScalePositions, mod);
     const activeMode = new PositionVector(lastScalePositions, mod);
@@ -3030,6 +3050,23 @@ const AutoModulation = (() => {
       return;
     }
 
+    // Autoreset: heldNotes.length === 1 means the stack just went from
+    // empty to one note — a fresh phrase starting (a "retrigger"), as
+    // opposed to a note added on top of others already held. When the
+    // toggle is on, drop the automation's transposition and snap the
+    // chord-shift-degree back to baseline first, so this new phrase
+    // starts from the selected scale mode rather than wherever the last
+    // phrase modulated to. Mirrors AutoModalInterchange's handling;
+    // updateScaleLab() recomputes lastPreModulationScalePositions/
+    // lastScalePositions against the untransposed scale so the
+    // transpositionContainsNotes()/activeTransposition check just below
+    // runs against the freshly-reset state, not the pre-reset one.
+    if (autoResetEnabled && heldNotes.length === 1) {
+      autoModulationTransposition = null;
+      InputEngine.setChordShiftDegree(baseChordShiftDegree);
+      updateScaleLab();
+    }
+
     const mod = currentScaleMod();
     const baseScale = new PositionVector(lastPreModulationScalePositions, mod);
     const activeTransposition = new PositionVector(lastScalePositions, mod);
@@ -3105,6 +3142,16 @@ let autoSubMode = 'interchange';
 function currentAutoSubModeModule() {
   return autoSubMode === 'modulation' ? AutoModulation : AutoModalInterchange;
 }
+
+// Autoreset: when on, a "retrigger" — a new note pressed while nothing
+// else is held, i.e. the start of a fresh phrase — snaps the scale back
+// to the active sub-mode's baseline (same effect as clicking Reset)
+// BEFORE that note's own automation runs, instead of leaving whatever
+// rotation/transposition the previous phrase drifted to in place. Off
+// by default so existing "stays put between phrases" behavior is
+// unchanged unless the user opts in. Read by both AutoModalInterchange
+// and AutoModulation's onHeldNotesChanged.
+let autoResetEnabled = false;
 
 // MIDI note number → name, e.g. 60 -> "C4"
 function midiNoteName(n) {
@@ -5919,6 +5966,19 @@ document.querySelectorAll('#auto-submode-toggle .ctab:not([disabled])').forEach(
 // the button is only visible while Auto's panel is showing anyway.
 document.getElementById('auto-reset-btn').addEventListener('click', () => {
   currentAutoSubModeModule().reset();
+});
+
+// Autoreset toggle: purely a flag read by each Auto sub-module's
+// onHeldNotesChanged (see autoResetEnabled's declaration above) — no
+// immediate effect on the live scale when flipped, since it only acts
+// at the moment of the next retrigger.
+const autoresetToggle = document.getElementById('autoreset-toggle');
+const autoresetToggleLabel = document.getElementById('autoreset-toggle-label');
+const autoresetToggleText = document.getElementById('autoreset-toggle-text');
+autoresetToggle.addEventListener('change', () => {
+  autoResetEnabled = autoresetToggle.checked;
+  autoresetToggleLabel.classList.toggle('on', autoResetEnabled);
+  autoresetToggleText.textContent = autoResetEnabled ? 'Autoreset On' : 'Autoreset Off';
 });
 
 // Distance-reference toggle (Original / Current): shared by both Auto
