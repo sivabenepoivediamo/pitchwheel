@@ -135,11 +135,6 @@ Chord tones are placed at their actual octave as set by the Octave slider, not f
 
 Playback uses the Web Audio API with sine oscillators. No samples, no external audio files.
 
-Scale: **▶ Play ascending** sequences the scale tones with a 280 ms gap. **▶ Play as chord** sounds all scale tones simultaneously.
-
-Chord: **▶ Play as chord** sounds all chord tones together. **▶ Play arpeggio** sequences them with a 240 ms gap.
-
-Both use the Octave slider value for pitch placement (C0 = step 0 in the current mod, C4/middle C = step 60 in mod 12).
 
 ---
 
